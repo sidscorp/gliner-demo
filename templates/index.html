@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>GLiNER Entity Explorer</title>
+  <link rel="stylesheet" href="/static/style.css?v=2">
+</head>
+<body>
+  <div class="container">
+    <h1>GLiNER Entity Explorer</h1>
+    <p class="subtitle">Zero-shot named entity recognition — define any entity types you want.</p>
+
+    <!-- Top row: input text (left) + output (right) -->
+    <div class="panes">
+      <div class="pane pane-input">
+        <label for="text-input">Input Text</label>
+        <textarea id="text-input" placeholder="Paste or type your text here...">Reference: WL-2026-TEST-483
+
+VIA OVERNIGHT COURIER
+
+February 15, 2026
+
+Mr. James Aris
+Chief Operating Officer
+AeroGen Pharmaceuticals Ltd.
+4500 Biotech Plaza
+South San Francisco, CA 94080
+
+Dear Mr. Aris:
+
+The U.S. Food and Drug Administration (FDA) inspected your drug manufacturing facility, AeroGen Pharmaceuticals, FEI 3001234567, from November 2 to November 14, 2025.
+
+1. Failure to thoroughly investigate any unexplained discrepancy or failure of a batch (21 CFR 211.192).
+
+During the inspection, we found that your firm released ten batches of PulmoClear-9 (Albuterol Sulfate Inhalation Solution) despite failing stability tests. Specifically, for batch #AG-88210, you recorded a potency assay of 104.2%, which exceeds your upper limit. Your internal investigation 25-09-INV concluded that the failure was due to a faulty sensor on the Micro-Mix 5000 high-shear granulator. However, you failed to evaluate the impact on the proprietary lipid-nanoparticle coating process used to stabilize the drug.
+
+2. Failure to establish adequate written procedures for production and process control (21 CFR 211.100(a)).
+
+We observed that your sterilization cycles for the Vial-Fill-Line-4 use a non-standard e-beam irradiation duration. Your firm's secret manufacturing SOP, SOP-MFG-992, specifies an exposure of 18.5 kilograys (kGy) for a period of 420 seconds. Our investigator, Sarah Jenkins, noted that your validation report only supported a window of 300 to 350 seconds.
+
+Furthermore, you failed to justify the use of Bio-Shield 80 as a primary cleaning agent, which is supplied exclusively by Vertex Chemical Corp. Your firm claims this agent is necessary to remove residues of the active ingredient AG-724-Peptide, but you provided no quantitative data to support this.
+
+The violations cited in this letter are not intended to be an all-inclusive list of deficiencies. You are responsible for investigating and determining the causes of these violations and for preventing their recurrence. Within 15 working days of receipt of this letter, please notify this office in writing of the specific steps you have taken to correct any violations.
+
+Sincerely,
+/s/
+Program Division Director</textarea>
+      </div>
+
+      <div class="pane pane-output">
+        <div class="output-header">
+          <label>Annotated Output</label>
+          <div id="inference-info" class="inference-info" style="display:none;"></div>
+        </div>
+        <div id="annotated-text" class="annotated-text">
+          <span class="output-placeholder">Results will appear here after extraction.</span>
+        </div>
+        <div id="loading" class="loading" style="display:none;">
+          <div class="spinner"></div>
+          <div class="loading-info">
+            <span id="loading-msg">Extracting entities...</span>
+            <span id="loading-timer" class="loading-timer"></span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Controls below -->
+    <div class="controls-section">
+      <div class="controls-grid">
+        <div class="controls-left">
+          <label for="labels-input">Entity Labels <span class="hint">(comma-separated)</span></label>
+          <textarea id="labels-input" rows="2" placeholder="e.g. Person Name, Organization, Address, Date">PROPRIETARY_DRUG, BATCH_NUMBER, EQUIPMENT_NAME, PROCESS_PARAMETER, PROPRIETARY_SOP, VENDOR_NAME, TECHNOLOGY_METHOD</textarea>
+          <div id="label-chips" class="label-chips"></div>
+
+          <div id="descriptions-section" class="descriptions-section" style="display:none;">
+            <label>Label Descriptions <span class="hint">(GLiNER2 — describe what each label means for better accuracy)</span></label>
+            <div id="descriptions-fields"></div>
+          </div>
+        </div>
+
+        <div class="controls-right">
+          <div class="model-row">
+            <label for="model-select">Model</label>
+            <select id="model-select"></select>
+          </div>
+          <div id="model-desc-box" class="model-desc-box"></div>
+
+          <div class="threshold-row">
+            <label for="threshold">Threshold: <span id="threshold-value">0.50</span></label>
+            <input id="threshold" type="range" min="0.05" max="0.95" step="0.05" value="0.50">
+          </div>
+
+          <button id="run-btn" onclick="runPrediction()">Extract Entities</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Results below -->
+    <div id="results" class="results-section" style="display:none;">
+      <h2>Labels Legend</h2>
+      <div id="results-legend" class="results-legend"></div>
+
+      <h2>Entities Found <span id="entity-count" class="entity-count"></span></h2>
+      <table id="entity-table">
+        <thead>
+          <tr>
+            <th>Entity</th>
+            <th>Label</th>
+            <th>Confidence</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+
+    <div id="error" class="error" style="display:none;"></div>
+  </div>
+
+  <script>
+    const COLORS = [
+      '#e6194b', '#3cb44b', '#4363d8', '#f58231', '#911eb4',
+      '#42d4f4', '#f032e6', '#bfef45', '#fabed4', '#469990',
+      '#dcbeff', '#9A6324', '#800000', '#aaffc3', '#808000',
+    ];
+
+    const thresholdSlider = document.getElementById('threshold');
+    const thresholdValue = document.getElementById('threshold-value');
+    thresholdSlider.addEventListener('input', () => {
+      thresholdValue.textContent = parseFloat(thresholdSlider.value).toFixed(2);
+    });
+
+    // ── Model selector ──
+    let modelData = [];
+    const modelSelect = document.getElementById('model-select');
+    const modelDescBox = document.getElementById('model-desc-box');
+    const descriptionsSection = document.getElementById('descriptions-section');
+
+    fetch('/models').then(r => r.json()).then(data => {
+      modelData = data.models;
+      modelSelect.innerHTML = data.models.map(m =>
+        `<option value="${m.id}" ${m.id === data.default ? 'selected' : ''}>${m.name}</option>`
+      ).join('');
+      updateModelUI();
+    });
+
+    modelSelect.addEventListener('change', updateModelUI);
+
+    function updateModelUI() {
+      const sel = modelData.find(m => m.id === modelSelect.value);
+      modelDescBox.textContent = sel ? sel.description : '';
+      if (sel && sel.supports_descriptions) {
+        descriptionsSection.style.display = 'block';
+        renderDescriptionFields();
+      } else {
+        descriptionsSection.style.display = 'none';
+      }
+    }
+
+    // ── Label chips + description fields ──
+    const labelsInput = document.getElementById('labels-input');
+    let labelDescriptions = {
+      'PROPRIETARY_DRUG': 'Names or identifiers of proprietary drug products, compounds, peptides, or active pharmaceutical ingredients',
+      'BATCH_NUMBER': 'Manufacturing batch identifiers, lot numbers, or production run IDs',
+      'EQUIPMENT_NAME': 'Specific manufacturing machines, production lines, granulators, or filling equipment',
+      'PROCESS_PARAMETER': 'Numeric process values including exposure doses in kilograys, durations in seconds, potency percentages, or temperature ranges',
+      'PROPRIETARY_SOP': 'Internal standard operating procedure document numbers or codes',
+      'VENDOR_NAME': 'Names of third-party chemical suppliers, equipment vendors, or service providers',
+      'TECHNOLOGY_METHOD': 'Proprietary manufacturing techniques, coating processes, sterilization methods, or irradiation approaches',
+    };
+
+    function getLabels() {
+      return labelsInput.value.split(',').map(l => l.trim()).filter(Boolean);
+    }
+
+    function renderChips() {
+      const chips = document.getElementById('label-chips');
+      const labels = getLabels();
+      chips.innerHTML = labels.map((l, i) => {
+        const color = COLORS[i % COLORS.length];
+        return `<span class="chip" style="background:${color}20; border:1px solid ${color}; color:${color};">${l}</span>`;
+      }).join('');
+      const sel = modelData.find(m => m.id === modelSelect.value);
+      if (sel && sel.supports_descriptions) {
+        renderDescriptionFields();
+      }
+    }
+
+    function renderDescriptionFields() {
+      const container = document.getElementById('descriptions-fields');
+      const labels = getLabels();
+      if (!labels.length) {
+        container.innerHTML = '<span class="hint">Add labels above to add descriptions.</span>';
+        return;
+      }
+      container.innerHTML = labels.map((l, i) => {
+        const color = COLORS[i % COLORS.length];
+        const val = labelDescriptions[l] || '';
+        return `<div class="desc-row">
+          <span class="desc-label" style="color:${color};">${l}</span>
+          <input type="text" class="desc-input" data-label="${l}"
+            placeholder="Describe what '${l}' means..."
+            value="${escapeAttr(val)}"
+            oninput="labelDescriptions[this.dataset.label] = this.value">
+        </div>`;
+      }).join('');
+    }
+
+    function escapeAttr(s) {
+      return s.replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;');
+    }
+
+    labelsInput.addEventListener('input', renderChips);
+    renderChips();
+
+    // ── Loading timer ──
+    const EXPECTED_TIMES = { 'gliner2-large': 27, 'gliner-large': 16 };
+    let loadingInterval = null;
+
+    function startLoadingTimer(modelId) {
+      const loadingMsg = document.getElementById('loading-msg');
+      const loadingTimer = document.getElementById('loading-timer');
+      const sel = modelData.find(m => m.id === modelId);
+      const name = sel ? sel.name : modelId;
+      const expected = EXPECTED_TIMES[modelId] || 15;
+
+      loadingMsg.textContent = `Running ${name}...`;
+      const startTime = Date.now();
+
+      function tick() {
+        const elapsed = ((Date.now() - startTime) / 1000).toFixed(0);
+        loadingTimer.textContent = `${elapsed}s / ~${expected}s`;
+      }
+      tick();
+      loadingInterval = setInterval(tick, 500);
+    }
+
+    function stopLoadingTimer() {
+      if (loadingInterval) { clearInterval(loadingInterval); loadingInterval = null; }
+      document.getElementById('loading-timer').textContent = '';
+    }
+
+    // ── Prediction ──
+    async function runPrediction() {
+      const text = document.getElementById('text-input').value.trim();
+      const labelsRaw = document.getElementById('labels-input').value.trim();
+      const threshold = parseFloat(thresholdSlider.value);
+      const errorDiv = document.getElementById('error');
+      const resultsDiv = document.getElementById('results');
+      const loadingDiv = document.getElementById('loading');
+      const annotatedDiv = document.getElementById('annotated-text');
+      const infoDiv = document.getElementById('inference-info');
+
+      errorDiv.style.display = 'none';
+      resultsDiv.style.display = 'none';
+      infoDiv.style.display = 'none';
+      annotatedDiv.innerHTML = '';
+
+      if (!text || !labelsRaw) {
+        errorDiv.textContent = 'Please provide both text and at least one label.';
+        errorDiv.style.display = 'block';
+        return;
+      }
+
+      const labels = labelsRaw.split(',').map(l => l.trim()).filter(Boolean);
+      const model = modelSelect.value;
+
+      const sel = modelData.find(m => m.id === model);
+      let descriptions = null;
+      if (sel && sel.supports_descriptions) {
+        const hasAny = labels.some(l => (labelDescriptions[l] || '').trim());
+        if (hasAny) {
+          descriptions = {};
+          labels.forEach(l => { descriptions[l] = labelDescriptions[l] || ''; });
+        }
+      }
+
+      const btn = document.getElementById('run-btn');
+      btn.disabled = true;
+      loadingDiv.style.display = 'flex';
+      startLoadingTimer(model);
+
+      try {
+        const body = { text, labels, threshold, model };
+        if (descriptions) body.descriptions = descriptions;
+
+        const resp = await fetch('/predict', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+
+        if (!resp.ok) throw new Error(`Server error: ${resp.status}`);
+        const data = await resp.json();
+        renderResults(text, data.entities, labels, data.inference_ms, data.model, data.used_descriptions);
+      } catch (err) {
+        errorDiv.textContent = `Error: ${err.message}`;
+        errorDiv.style.display = 'block';
+      } finally {
+        stopLoadingTimer();
+        btn.disabled = false;
+        loadingDiv.style.display = 'none';
+      }
+    }
+
+    function renderResults(text, entities, labels, inferenceMs, modelId, usedDescriptions) {
+      const colorMap = {};
+      labels.forEach((l, i) => { colorMap[l] = COLORS[i % COLORS.length]; });
+
+      // Inference info badge
+      const sel = modelData.find(m => m.id === modelId);
+      const modelName = sel ? sel.name : modelId;
+      const descBadge = usedDescriptions ? ' <span class="info-desc">+ described labels</span>' : '';
+      const infoDiv = document.getElementById('inference-info');
+      infoDiv.innerHTML = `<span class="info-backend">${modelName}${descBadge}</span> <span class="info-time">${inferenceMs} ms</span>`;
+      infoDiv.style.display = 'flex';
+
+      // Annotated text in the output pane
+      const sorted = [...entities].sort((a, b) => a.start - b.start);
+      let html = '';
+      let cursor = 0;
+
+      for (const ent of sorted) {
+        if (ent.start < cursor) continue;
+        if (ent.start > cursor) {
+          html += escapeHtml(text.slice(cursor, ent.start));
+        }
+        const color = colorMap[ent.label] || '#888';
+        html += `<mark style="background:${color}20; border-bottom: 2px solid ${color};">`
+              + escapeHtml(text.slice(ent.start, ent.end))
+              + `<span class="entity-tag" style="background:${color};">${ent.label}</span>`
+              + `</mark>`;
+        cursor = ent.end;
+      }
+      if (cursor < text.length) {
+        html += escapeHtml(text.slice(cursor));
+      }
+
+      document.getElementById('annotated-text').innerHTML = html;
+      document.getElementById('entity-count').textContent = `(${entities.length})`;
+
+      // Legend
+      const hitCounts = {};
+      labels.forEach(l => { hitCounts[l] = 0; });
+      entities.forEach(e => { hitCounts[e.label] = (hitCounts[e.label] || 0) + 1; });
+      const legend = document.getElementById('results-legend');
+      legend.innerHTML = labels.map((l, i) => {
+        const color = colorMap[l] || '#888';
+        const count = hitCounts[l] || 0;
+        const dimmed = count === 0 ? 'opacity:0.4;' : '';
+        return `<span class="legend-item" style="${dimmed}">
+          <span class="legend-dot" style="background:${color};"></span>
+          ${l} <span class="legend-count">(${count})</span>
+        </span>`;
+      }).join('');
+
+      // Entity table
+      const tbody = document.querySelector('#entity-table tbody');
+      tbody.innerHTML = '';
+      for (const ent of sorted) {
+        const color = colorMap[ent.label] || '#888';
+        const pct = (ent.score * 100).toFixed(1);
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td><code>${escapeHtml(ent.text)}</code></td>
+          <td><span class="label-chip" style="background:${color};">${ent.label}</span></td>
+          <td>
+            <div class="confidence-bar">
+              <div class="confidence-fill" style="width:${pct}%; background:${color};"></div>
+            </div>
+            <span class="confidence-pct">${pct}%</span>
+          </td>`;
+        tbody.appendChild(tr);
+      }
+
+      document.getElementById('results').style.display = 'block';
+    }
+
+    function escapeHtml(str) {
+      const div = document.createElement('div');
+      div.textContent = str;
+      return div.innerHTML;
+    }
+  </script>
+</body>
+</html>
